@@ -1,0 +1,742 @@
+---
+description: 本 NestJS 项目详细开发规则
+globs: 
+alwaysApply: false
+---
+# NestJS Development Guidelines
+
+## Project Structure
+
+This project follows a modular architecture based on the structure in @src/app.module.ts:
+
+```
+src/
+├── app.module.ts           # Main application module
+├── app.controller.ts       # Root controller
+├── app.service.ts         # Root service
+├── main.ts                # Application entry point
+├── config/                # Configuration files
+├── decorators/            # Custom decorators
+├── filters/               # Exception filters
+├── guards/                # Authentication & authorization guards
+├── interceptors/          # Request/response interceptors
+├── types/                 # TypeScript type definitions
+├── utils/                 # Utility functions
+└── modules/               # Feature modules
+    ├── shared/            # Shared services and utilities
+    ├── user/              # User management
+    ├── health/            # Self health for ops
+    └── ...                # Other feature modules
+```
+
+## Module Development Principles
+
+### 1. Dependency Injection (DI) Pattern
+
+- **Critical Rule**: Always follow DI pattern as implemented in `src/modules/shared`
+- Use constructor injection for dependencies
+- Prefer interface-based dependencies for better testability
+- Use `@Injectable()` decorator for all services
+
+```typescript
+@Injectable()
+export class TenantService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly logger: Logger,
+    private readonly cacheManager: Cache,
+  ) {}
+}
+```
+
+### 2. Module Structure
+
+Each feature module should follow this structure:
+
+```
+feature-module/
+├── feature.module.ts      # Module definition
+├── feature.controller.ts  # HTTP controllers
+├── feature.service.ts     # Business logic
+├── feature.dto.ts         # All DTOs for this module (request/response)
+├── feature.types.ts       # TypeScript types and interfaces
+└── entities/              # Database entities (if using TypeORM)
+    └── feature.entity.ts
+```
+
+**DTO Organization Rules:**
+- All DTOs for a module should be in a single `[module-name].dto.ts` file
+- Group related DTOs together with clear naming conventions
+- Include both request DTOs (Create, Update, Query) and response DTOs
+- Use barrel exports for easy importing
+
+Example DTO file structure:
+
+```typescript
+// tenant.dto.ts
+import { z } from 'zod';
+import { createZodDto } from 'nestjs-zod';
+
+// ============ Request DTOs ============
+const CreateTenantSchema = z.object({
+  name: z.string().min(1).max(100),
+  description: z.string().optional(),
+  settings: z.record(z.any()).optional(),
+});
+
+const UpdateTenantSchema = CreateTenantSchema.partial();
+
+const GetTenantsSchema = z.object({
+  page: z.coerce.number().min(1).default(1),
+  limit: z.coerce.number().min(1).max(100).default(10),
+  search: z.string().optional(),
+  status: z.enum(['active', 'inactive']).optional(),
+});
+
+// ============ Response DTOs ============
+const TenantResponseSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  status: z.enum(['active', 'inactive']),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+const PaginatedTenantsResponseSchema = z.object({
+  data: z.array(TenantResponseSchema),
+  meta: z.object({
+    page: z.number(),
+    limit: z.number(),
+    total: z.number(),
+    totalPages: z.number(),
+  }),
+});
+
+// ============ DTO Classes ============
+export class CreateTenantDto extends createZodDto(CreateTenantSchema) {}
+export class UpdateTenantDto extends createZodDto(UpdateTenantSchema) {}
+export class GetTenantsDto extends createZodDto(GetTenantsSchema) {}
+export class TenantResponseDto extends createZodDto(TenantResponseSchema) {}
+export class PaginatedTenantsResponseDto extends createZodDto(PaginatedTenantsResponseSchema) {}
+
+// ============ Barrel Exports ============
+export type {
+  CreateTenantDto,
+  UpdateTenantDto,
+  GetTenantsDto,
+  TenantResponseDto,
+  PaginatedTenantsResponseDto,
+};
+```
+
+### 3. Controller Best Practices
+
+```typescript
+@Controller('api/tenants')
+@ApiTags('Tenants')
+export class TenantController {
+  constructor(private readonly tenantService: TenantService) {}
+
+  @Get()
+  @ApiOperation({ summary: 'Get all tenants' })
+  @ApiResponse({ status: 200, description: 'Success', type: [TenantResponseDto] })
+  async findAll(@Query() query: GetTenantsDto): Promise<TenantResponseDto[]> {
+    return this.tenantService.findAll(query);
+  }
+
+  @Post()
+  @ApiOperation({ summary: 'Create a new tenant' })
+  @ApiResponse({ status: 201, description: 'Created', type: TenantResponseDto })
+  @ApiResponse({ status: 400, description: 'Bad Request' })
+  async create(@Body() createTenantDto: CreateTenantDto): Promise<TenantResponseDto> {
+    return this.tenantService.create(createTenantDto);
+  }
+}
+```
+
+### 4. Service Layer Guidelines
+
+```typescript
+@Injectable()
+export class TenantService {
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+    private readonly logger: Logger,
+  ) {}
+
+  async findAll(query: GetTenantsDto): Promise<TenantResponseDto[]> {
+    try {
+      // Use caching for frequently accessed data
+      const cacheKey = `tenants:${JSON.stringify(query)}`;
+      const cached = await this.cache.get(cacheKey);
+      
+      if (cached) {
+        return cached;
+      }
+
+      const tenants = await this.prisma.tenant.findMany({
+        where: this.buildWhereClause(query),
+        select: this.getSelectFields(),
+      });
+
+      await this.cache.set(cacheKey, tenants, 300000); // 5 minutes
+      return tenants;
+    } catch (error) {
+      this.logger.error('Failed to fetch tenants', error);
+      throw new InternalServerErrorException('Failed to fetch tenants');
+    }
+  }
+
+  private buildWhereClause(query: GetTenantsDto) {
+    // Build dynamic where clause based on query parameters
+  }
+
+  private getSelectFields() {
+    // Define which fields to select for better performance
+  }
+}
+```
+
+## Data Validation with Zod
+
+- Use Zod schemas for data validation as configured in @zod.mdc
+- Create DTO classes using `createZodDto` from `nestjs-zod`
+- Organize all DTOs for a module in a single `[module-name].dto.ts` file
+- Use consistent schema naming and grouping patterns
+
+### DTO File Organization Pattern
+
+```typescript
+// tenant.dto.ts - Complete example of module DTO organization
+import { z } from 'zod';
+import { createZodDto } from 'nestjs-zod';
+
+// ============ Base Schemas ============
+const BaseTenantSchema = z.object({
+  name: z.string().min(1).max(100),
+  description: z.string().optional(),
+  settings: z.record(z.any()).optional(),
+  status: z.enum(['active', 'inactive']).default('active'),
+});
+
+// ============ Request DTOs ============
+const CreateTenantSchema = BaseTenantSchema.omit({ status: true });
+const UpdateTenantSchema = BaseTenantSchema.partial();
+const GetTenantsSchema = z.object({
+  page: z.coerce.number().min(1).default(1),
+  limit: z.coerce.number().min(1).max(100).default(10),
+  search: z.string().optional(),
+  status: z.enum(['active', 'inactive']).optional(),
+  sortBy: z.enum(['name', 'createdAt', 'updatedAt']).default('createdAt'),
+  sortOrder: z.enum(['asc', 'desc']).default('desc'),
+});
+
+// ============ Response DTOs ============
+const TenantResponseSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  status: z.enum(['active', 'inactive']),
+  settings: z.record(z.any()).nullable(),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+const PaginatedTenantsResponseSchema = z.object({
+  data: z.array(TenantResponseSchema),
+  meta: z.object({
+    page: z.number(),
+    limit: z.number(),
+    total: z.number(),
+    totalPages: z.number(),
+    hasNextPage: z.boolean(),
+    hasPrevPage: z.boolean(),
+  }),
+});
+
+// ============ Export DTO Classes ============
+export class CreateTenantDto extends createZodDto(CreateTenantSchema) {}
+export class UpdateTenantDto extends createZodDto(UpdateTenantSchema) {}
+export class GetTenantsDto extends createZodDto(GetTenantsSchema) {}
+export class TenantResponseDto extends createZodDto(TenantResponseSchema) {}
+export class PaginatedTenantsResponseDto extends createZodDto(PaginatedTenantsResponseSchema) {}
+
+// ============ Type Exports ============
+export type CreateTenantType = z.infer<typeof CreateTenantSchema>;
+export type UpdateTenantType = z.infer<typeof UpdateTenantSchema>;
+export type GetTenantsType = z.infer<typeof GetTenantsSchema>;
+export type TenantResponseType = z.infer<typeof TenantResponseSchema>;
+export type PaginatedTenantsResponseType = z.infer<typeof PaginatedTenantsResponseSchema>;
+```
+
+### Import Pattern in Controllers
+
+```typescript
+// tenant.controller.ts
+import {
+  CreateTenantDto,
+  UpdateTenantDto,
+  GetTenantsDto,
+  TenantResponseDto,
+  PaginatedTenantsResponseDto,
+} from './tenant.dto';
+
+@Controller('api/tenants')
+@ApiTags('Tenants')
+export class TenantController {
+  // ... controller implementation
+}
+```
+
+## Database Integration (Prisma)
+
+- Use Prisma Client for database operations
+- Implement proper error handling for database queries
+- Use transactions for related operations
+- Implement soft deletes where appropriate
+
+```typescript
+async updateTenant(id: string, data: UpdateTenantDto): Promise<TenantResponseDto> {
+  return this.prisma.$transaction(async (tx) => {
+    // Check if tenant exists
+    const existing = await tx.tenant.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Tenant not found');
+    }
+
+    // Update tenant
+    const updated = await tx.tenant.update({
+      where: { id },
+      data,
+    });
+
+    // Clear related cache
+    await this.cache.del(`tenant:${id}`);
+    
+    return updated;
+  });
+}
+```
+
+## Authentication & Authorization
+
+- Use JWT-based authentication as implemented in guards
+- Implement role-based access control (RBAC)
+- Use custom decorators for route protection
+
+```typescript
+@Get(':id')
+@UseGuards(AuthGuard, TenantGuard, PermissionGuard)
+@Permission('tenant:read')
+@ApiOperation({ summary: 'Get tenant by ID' })
+async findOne(@Param('id') id: string): Promise<TenantResponseDto> {
+  return this.tenantService.findOne(id);
+}
+```
+
+## Error Handling
+
+- Use NestJS built-in exception filters
+- Create custom exception classes for business logic errors
+- Log errors appropriately with context
+
+```typescript
+import { HttpException, HttpStatus } from '@nestjs/common';
+
+export class TenantNotFoundException extends HttpException {
+  constructor(id: string) {
+    super(
+      {
+        message: 'Tenant not found',
+        error: 'TENANT_NOT_FOUND',
+        tenantId: id,
+      },
+      HttpStatus.NOT_FOUND,
+    );
+  }
+}
+```
+
+## Caching Strategy
+
+- Use Redis-based caching as configured in @src/app.module.ts
+- Cache frequently accessed data with appropriate TTL
+- Implement cache invalidation strategies
+
+```typescript
+@Injectable()
+export class TenantService {
+  private readonly CACHE_TTL = 300000; // 5 minutes
+
+  async findOne(id: string): Promise<TenantResponseDto> {
+    const cacheKey = `tenant:${id}`;
+    
+    // Try cache first
+    const cached = await this.cache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    // Fetch from database
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id },
+    });
+
+    if (!tenant) {
+      throw new TenantNotFoundException(id);
+    }
+
+    // Cache the result
+    await this.cache.set(cacheKey, tenant, this.CACHE_TTL);
+    
+    return tenant;
+  }
+}
+```
+
+## API Documentation
+
+- Use Swagger/OpenAPI decorators for API documentation
+- Provide clear descriptions and examples
+- Document all possible response codes
+
+```typescript
+@ApiOperation({ 
+  summary: 'Create a new tenant',
+  description: 'Creates a new tenant with the provided information'
+})
+@ApiResponse({ 
+  status: 201, 
+  description: 'Tenant created successfully',
+  type: TenantResponseDto 
+})
+@ApiResponse({ 
+  status: 400, 
+  description: 'Invalid input data',
+  schema: {
+    type: 'object',
+    properties: {
+      message: { type: 'string' },
+      error: { type: 'string' }
+    }
+  }
+})
+@ApiResponse({ 
+  status: 409, 
+  description: 'Tenant with this name already exists'
+})
+```
+
+## Logging
+
+- Use the configured PixLogger with request context
+- Include relevant metadata in log messages
+- Use appropriate log levels
+
+```typescript
+@Injectable()
+export class TenantService {
+  constructor(private readonly logger: Logger) {}
+
+  async create(data: CreateTenantDto): Promise<TenantResponseDto> {
+    this.logger.log('Creating new tenant', { 
+      tenantName: data.name,
+      operation: 'create'
+    });
+
+    try {
+      const tenant = await this.prisma.tenant.create({ data });
+      
+      this.logger.log('Tenant created successfully', {
+        tenantId: tenant.id,
+        tenantName: tenant.name
+      });
+      
+      return tenant;
+    } catch (error) {
+      this.logger.error('Failed to create tenant', {
+        error: error.message,
+        tenantName: data.name
+      });
+      throw error;
+    }
+  }
+}
+```
+
+## DTO Best Practices
+
+### File Naming Convention
+- Use `[module-name].dto.ts` for all module DTOs
+- Examples: `tenant.dto.ts`, `user.dto.ts`, `storage.dto.ts`
+
+### Schema Organization
+- Group schemas by purpose using comments
+- Follow this order: Base Schemas → Request DTOs → Response DTOs
+- Use descriptive schema names ending with "Schema"
+
+### DTO Class Naming
+- Request DTOs: `Create[Entity]Dto`, `Update[Entity]Dto`, `Get[Entity]sDto`
+- Response DTOs: `[Entity]ResponseDto`, `Paginated[Entity]sResponseDto`
+- Use consistent naming across all modules
+
+### Code Organization Pattern
+```typescript
+// ============ Base Schemas ============
+// Shared schemas that other schemas extend or reference
+
+// ============ Request DTOs ============  
+// DTOs for incoming requests (POST, PUT, GET query params)
+
+// ============ Response DTOs ============
+// DTOs for outgoing responses
+
+// ============ Export DTO Classes ============
+// All createZodDto classes
+
+// ============ Type Exports ============
+// TypeScript types for internal use
+```
+
+### Schema Reuse Guidelines
+- Create base schemas for common fields
+- Use `.omit()`, `.pick()`, `.partial()` for schema variations
+- Share common pagination and sorting schemas across modules
+
+### Validation Rules
+- Always validate input data with appropriate constraints
+- Use descriptive error messages
+- Include default values where appropriate
+- Use coercion for query parameters (`z.coerce.number()`)
+
+### URL Array Parameters
+- **Critical Rule**: For URL query parameters carrying array data, use standard array encoding format instead of comma-separated strings
+- Use `z.array(z.string())` for array parameters in Zod schemas
+- Use `type: [String]` in `@ApiProperty()` decorators for Swagger documentation
+- This ensures compatibility with standard HTTP client libraries and better API usability
+
+**Correct Array Parameter Format:**
+```typescript
+// ✅ Correct: Standard array encoding
+const QuerySchema = z.object({
+  tags: z.array(z.string()),          // Array of strings
+  ids: z.array(z.coerce.number()),    // Array of numbers (with coercion)
+  categories: z.array(z.enum(['a', 'b', 'c'])), // Array of enums
+});
+
+export class QueryDto extends createZodDto(QuerySchema) {
+  @ApiProperty({ 
+    type: [String],
+    description: 'Array of tags to filter by',
+    example: ['tag1', 'tag2', 'tag3']
+  })
+  tags: string[];
+
+  @ApiProperty({ 
+    type: [Number],
+    description: 'Array of IDs to filter by',
+    example: [1, 2, 3]
+  })
+  ids: number[];
+}
+```
+
+**URL Examples:**
+```bash
+# ✅ Correct: Standard array encoding
+GET /api/items?tags=frontend&tags=backend&tags=api
+GET /api/items?ids=1&ids=2&ids=3
+
+# ❌ Incorrect: Comma-separated string
+GET /api/items?tags=frontend,backend,api
+GET /api/items?ids=1,2,3
+```
+
+**Avoid Comma-Separated Strings:**
+```typescript
+// ❌ Avoid: Comma-separated string transformation
+const QuerySchema = z.object({
+  tags: z.string().transform(str => str.split(',')),  // Don't do this
+});
+
+export class QueryDto {
+  @ApiProperty({ 
+    description: 'Comma-separated list of tags',
+    example: 'tag1,tag2,tag3'
+  })
+  tags: string;  // Inconsistent with actual array usage
+}
+```
+
+**Benefits of Standard Array Encoding:**
+- Compatible with all HTTP client libraries (Axios, Fetch, etc.)
+- Consistent with OpenAPI/Swagger specifications
+- Better type safety and validation
+- Easier to use with frontend frameworks
+- No need for manual string parsing/transformation
+
+### Example of Complex DTO Structure
+```typescript
+// user.dto.ts
+import { z } from 'zod';
+import { createZodDto } from 'nestjs-zod';
+
+// ============ Base Schemas ============
+const BaseUserSchema = z.object({
+  username: z.string().min(3).max(50),
+  email: z.string().email(),
+  firstName: z.string().min(1).max(100),
+  lastName: z.string().min(1).max(100),
+  role: z.enum(['admin', 'user', 'viewer']),
+  isActive: z.boolean().default(true),
+});
+
+const UserQuerySchema = z.object({
+  page: z.coerce.number().min(1).default(1),
+  limit: z.coerce.number().min(1).max(100).default(10),
+  search: z.string().optional(),
+  role: z.enum(['admin', 'user', 'viewer']).optional(),
+  isActive: z.boolean().optional(),
+  sortBy: z.enum(['username', 'email', 'createdAt']).default('createdAt'),
+  sortOrder: z.enum(['asc', 'desc']).default('desc'),
+});
+
+// ============ Request DTOs ============
+const CreateUserSchema = BaseUserSchema.omit({ isActive: true });
+const UpdateUserSchema = BaseUserSchema.partial();
+const GetUsersSchema = UserQuerySchema;
+const ChangePasswordSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(8).regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/),
+});
+
+// ============ Response DTOs ============
+const UserResponseSchema = z.object({
+  id: z.string(),
+  username: z.string(),
+  email: z.string(),
+  firstName: z.string(),
+  lastName: z.string(),
+  role: z.enum(['admin', 'user', 'viewer']),
+  isActive: z.boolean(),
+  lastLoginAt: z.date().nullable(),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+// ============ Export DTO Classes ============
+export class CreateUserDto extends createZodDto(CreateUserSchema) {}
+export class UpdateUserDto extends createZodDto(UpdateUserSchema) {}
+export class GetUsersDto extends createZodDto(GetUsersSchema) {}
+export class ChangePasswordDto extends createZodDto(ChangePasswordSchema) {}
+export class UserResponseDto extends createZodDto(UserResponseSchema) {}
+```
+
+### Complex Scenarios: When to Use @nestjs/swagger
+
+For complex scenarios where `nestjs-zod` is not suitable, such as circular references or highly nested structures, use `@nestjs/swagger` decorators instead.
+
+**Use Cases:**
+- Circular/self-referencing structures (tree-like data)
+- Complex nested objects with deep relationships
+- Dynamic schemas that can't be statically defined
+- When Zod's `z.lazy()` becomes too complex
+
+**Example: Self-Referencing Folder Structure**
+
+```typescript
+// folder.dto.ts
+import { ApiProperty } from '@nestjs/swagger';
+import { createZodDto } from 'nestjs-zod';
+import { z } from 'zod';
+
+// ============ Simple DTOs (use nestjs-zod) ============
+const CreateFolderSchema = z.object({
+  name: z.string().min(1).max(100),
+  parentId: z.number().optional(),
+});
+
+const UpdateFolderSchema = z.object({
+  name: z.string().min(1).max(100),
+});
+
+export class CreateFolderDto extends createZodDto(CreateFolderSchema) {}
+export class UpdateFolderDto extends createZodDto(UpdateFolderSchema) {}
+
+// ============ Complex DTOs (use @nestjs/swagger) ============
+export class FolderWithChildrenDto {
+  @ApiProperty({ type: 'number', format: 'int' })
+  id: number;
+
+  @ApiProperty({ type: 'string' })
+  uid: string;
+
+  @ApiProperty({ type: 'string' })
+  name: string;
+
+  @ApiProperty({ type: 'number', format: 'int' })
+  tenantId: number;
+
+  @ApiProperty({ type: 'number', format: 'int', nullable: true })
+  parentId: number | null;
+
+  @ApiProperty({ type: 'string', format: 'date-time' })
+  createdAt: Date;
+
+  @ApiProperty({ type: 'string', format: 'date-time' })
+  updatedAt: Date;
+
+  @ApiProperty({ type: 'string', format: 'date-time', nullable: true })
+  deletedAt: Date | null;
+
+  // Self-reference for nested structure
+  @ApiProperty({ 
+    type: () => [FolderWithChildrenDto],
+    description: 'Child folders nested within this folder'
+  })
+  children: FolderWithChildrenDto[];
+}
+
+// Mixed approach: Use both patterns in the same file
+export class FolderTreeResponseDto {
+  @ApiProperty({ type: () => [FolderWithChildrenDto] })
+  folders: FolderWithChildrenDto[];
+
+  @ApiProperty({ type: 'number' })
+  totalCount: number;
+}
+```
+
+**Guidelines for @nestjs/swagger DTOs:**
+- Use `@ApiProperty()` decorator for all properties
+- Specify `type` explicitly (use `() => [ClassName]` for arrays)
+- Use `nullable: true` for optional/null fields
+- Provide `description` for complex relationships
+- Use `format` for specific data types (date-time, int, etc.)
+- For self-references, use arrow functions: `type: () => [ClassName]`
+
+**When to Choose Each Approach:**
+
+| Scenario | Use nestjs-zod | Use @nestjs/swagger |
+|----------|----------------|-------------------|
+| Simple CRUD DTOs | ✅ | ❌ |
+| Input validation | ✅ | ❌ |
+| Circular references | ❌ | ✅ |
+| Complex nested structures | ❌ | ✅ |
+| Dynamic/computed properties | ❌ | ✅ |
+| Tree-like data structures | ❌ | ✅ |
+
+**File Organization with Mixed Approach:**
+```typescript
+// feature.dto.ts structure for complex modules
+// ============ Simple DTOs (nestjs-zod) ============
+// Request DTOs, simple response DTOs
+
+// ============ Complex DTOs (@nestjs/swagger) ============  
+// Self-referencing DTOs, deeply nested structures
+
+// ============ Exports ============
+// Both types of DTOs
+```
